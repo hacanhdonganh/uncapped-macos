@@ -23,6 +23,47 @@ static void h_setDisplaySyncEnabled(id self, SEL _cmd, BOOL on) {
     ((void (*)(id, SEL, BOOL))oSetSync)(self, _cmd, NO);
 }
 
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+static const CGFloat kHeadroom = 1.2;
+#endif
+
+static void installMetalHeadroom(void) {
+    Class cls = CAMetalLayer.class;
+#define FIX_METAL_VALUE(selectorName, Type, fixed) do { \
+    SEL sel = @selector(selectorName); \
+    Method m = class_getInstanceMethod(cls, sel); \
+    if (!m) break; \
+    IMP original = method_getImplementation(m); \
+    IMP override = imp_implementationWithBlock(^(id layer, Type requested) { \
+        ((void (*)(id, SEL, Type))original)(layer, sel, fixed); \
+    }); \
+    class_replaceMethod(cls, sel, override, method_getTypeEncoding(m)); \
+} while (0)
+    FIX_METAL_VALUE(setWantsExtendedDynamicRangeContent:, BOOL, NO);
+    FIX_METAL_VALUE(setEDRMetadata:, id, nil);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        FIX_METAL_VALUE(setPreferredDynamicRange:, id, CADynamicRangeHigh);
+        FIX_METAL_VALUE(setContentsHeadroom:, CGFloat, kHeadroom);
+    }
+#endif
+#undef FIX_METAL_VALUE
+}
+
+static void prepareMetalHeadroom(CAMetalLayer *layer) {
+    static char configured;
+    if (objc_getAssociatedObject(layer, &configured)) return;
+    if (layer.wantsExtendedDynamicRangeContent) layer.wantsExtendedDynamicRangeContent = NO;
+    if (layer.EDRMetadata) layer.EDRMetadata = nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        layer.preferredDynamicRange = CADynamicRangeHigh;
+        layer.contentsHeadroom = kHeadroom;
+    }
+#endif
+    objc_setAssociatedObject(layer, &configured, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static _Atomic double gBrightnessHold;
 static BOOL brightnessMoving(void) { return CACurrentMediaTime() < atomic_load(&gBrightnessHold); }
 static void watchBrightness(void) {
@@ -104,6 +145,7 @@ static void boostThisThread(void) {
 static id h_nextDrawable(id self, SEL _cmd) {
     boostThisThread();
     CAMetalLayer *layer = self;
+    prepareMetalHeadroom(layer);
     if (layer.displaySyncEnabled)
         ((void (*)(id, SEL, BOOL))oSetSync)(self, @selector(setDisplaySyncEnabled:), NO);
     if (layer.maximumDrawableCount < 3) layer.maximumDrawableCount = 3;
@@ -268,6 +310,7 @@ static void uncapped_init(void) {
         const char *e = getenv("UNCAPPED_FPS");
         if (e && atoi(e) > 0) gTargetFps = atoi(e);
         UCStartFrameLog(gTargetFps);
+        installMetalHeadroom();
         swizzle([CAMetalLayer class], @selector(setDisplaySyncEnabled:), (IMP)h_setDisplaySyncEnabled, &oSetSync);
         swizzle([CAMetalLayer class], @selector(nextDrawable), (IMP)h_nextDrawable, &oNextDrawable);
 
